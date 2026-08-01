@@ -6,6 +6,8 @@ import type {
   ExtensionStatusItem,
   ExtensionUiRequest,
   ExtensionWidgetItem,
+  SessionContext,
+  SessionHistoryPage,
   SessionInfo,
   SessionTreeNode,
 } from "@/lib/types";
@@ -19,12 +21,7 @@ export interface SessionData {
   filePath: string;
   tree: SessionTreeNode[];
   leafId: string | null;
-  context: {
-    messages: AgentMessage[];
-    entryIds: string[];
-    thinkingLevel: string;
-    model: { provider: string; modelId: string } | null;
-  };
+  context: SessionContext;
 }
 
 interface StreamingState {
@@ -330,6 +327,20 @@ type SlashCommandsResponse = {
   commands?: SlashCommandInfo[];
 };
 
+const SESSION_TURN_PAGE_SIZE = 5;
+
+function pagedHistoryParams(leafId?: string | null, beforeEntryId?: string): URLSearchParams {
+  const params = new URLSearchParams({
+    deferThinking: "1",
+    deferMedia: "1",
+    deferProcess: "1",
+    turnLimit: String(SESSION_TURN_PAGE_SIZE),
+  });
+  if (leafId) params.set("leafId", leafId);
+  if (beforeEntryId) params.set("before", beforeEntryId);
+  return params;
+}
+
 export function useAgentSession(opts: UseAgentSessionOptions) {
   const {
     session, newSessionCwd, onAgentEnd, onSessionCreated, onSessionForked,
@@ -344,6 +355,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [activeLeafId, setActiveLeafId] = useState<string | null>(null);
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const [entryIds, setEntryIds] = useState<string[]>([]);
+  const [historyPage, setHistoryPage] = useState<SessionHistoryPage | null>(null);
+  const [loadingEarlierMessages, setLoadingEarlierMessages] = useState(false);
   const [streamState, dispatch] = useReducer(streamReducer, { isStreaming: false, streamingMessage: null });
   const [agentRunning, setAgentRunning] = useState(false);
   const [bashRunning, setBashRunning] = useState(false);
@@ -407,6 +420,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const thinkingLevelOverrideRef = useRef<Exclude<ThinkingLevelOption, "auto"> | null>(null);
   const promptRunIdRef = useRef(0);
   const optimisticUserMessageKeyRef = useRef<string | null>(null);
+  const suppressNextMessageAutoScrollRef = useRef(false);
 
   const setToolPresetState = opts.setToolPreset ?? setToolPreset;
 
@@ -415,6 +429,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const sessionStats = useMemo(() => {
     if (sessionStatsOverride) return sessionStatsOverride;
+    if (historyPage?.aggregate) {
+      return {
+        sessionFile: data?.filePath || undefined,
+        sessionId: sessionIdRef.current ?? session?.id ?? "",
+        sessionName: session?.name,
+        ...historyPage.aggregate,
+        ...(contextUsage ? { contextUsage } : {}),
+      } satisfies SessionStatsInfo;
+    }
     const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
     let cost = 0;
     let userMessages = 0;
@@ -450,19 +473,20 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       cost,
       ...(contextUsage ? { contextUsage } : {}),
     } satisfies SessionStatsInfo;
-  }, [messages, sessionStatsOverride, contextUsage, data?.filePath, session?.id, session?.name]);
+  }, [messages, historyPage, sessionStatsOverride, contextUsage, data?.filePath, session?.id, session?.name]);
 
   const loadSession = useCallback(async (sid: string, showLoading = false, includeState = false) => {
     let messagesLoaded = false;
     try {
       if (showLoading) setLoading(true);
-      const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1" });
+      const params = pagedHistoryParams();
       const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}?${params}`);
       if (res.status === 404) {
         if (showLoading) {
           setData(null);
           setActiveLeafId(null);
           setMessages([]);
+          setHistoryPage(null);
           setError(null);
         }
         return null;
@@ -474,6 +498,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setActiveLeafId(d.leafId);
       setMessages(d.context.messages);
       setEntryIds(d.context.entryIds ?? []);
+      setHistoryPage(d.context.page ?? null);
       setCurrentModelOverride(null);
       setError(null);
       if (d.context.thinkingLevel && d.context.thinkingLevel !== "off") {
@@ -516,18 +541,60 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const loadContext = useCallback(async (sid: string, leafId: string | null) => {
     try {
-      const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1" });
-      if (leafId) params.set("leafId", leafId);
+      const params = pagedHistoryParams(leafId);
       const url = `/api/sessions/${encodeURIComponent(sid)}/context?${params}`;
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const d = await res.json() as { context: { messages: AgentMessage[]; entryIds: string[] } };
+      const d = await res.json() as { context: SessionContext };
       setMessages(d.context.messages);
       setEntryIds(d.context.entryIds ?? []);
+      setHistoryPage(d.context.page ?? null);
     } catch (e) {
       console.error("Failed to load context:", e);
     }
   }, []);
+
+  const loadEarlierMessages = useCallback(async () => {
+    const sid = sessionIdRef.current;
+    const beforeEntryId = historyPage?.beforeEntryId;
+    if (!sid || !historyPage?.hasMore || !beforeEntryId || loadingEarlierMessages) return 0;
+
+    const container = scrollContainerRef.current;
+    const distanceFromBottom = container ? container.scrollHeight - container.scrollTop : null;
+    setLoadingEarlierMessages(true);
+    try {
+      const params = pagedHistoryParams(activeLeafId, beforeEntryId);
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/context?${params}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const d = await res.json() as { context: SessionContext };
+      if (sessionIdRef.current !== sid) return 0;
+
+      const olderMessages = d.context.messages;
+      if (olderMessages.length === 0) {
+        setHistoryPage(d.context.page ?? { ...historyPage, hasMore: false, remainingMessages: 0 });
+        return 0;
+      }
+
+      suppressNextMessageAutoScrollRef.current = true;
+      setMessages((current) => [...olderMessages, ...current]);
+      setEntryIds((current) => [...d.context.entryIds, ...current]);
+      setHistoryPage(d.context.page ?? null);
+
+      if (container && distanceFromBottom !== null) {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            container.scrollTop = Math.max(0, container.scrollHeight - distanceFromBottom);
+          });
+        });
+      }
+      return olderMessages.length;
+    } catch (e) {
+      console.error("Failed to load earlier messages:", e);
+      return 0;
+    } finally {
+      setLoadingEarlierMessages(false);
+    }
+  }, [activeLeafId, historyPage, loadingEarlierMessages]);
 
   const loadTools = useCallback(async (sid: string) => {
     try {
@@ -1786,6 +1853,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   useEffect(() => {
     if (messages.length > 0) {
+      if (suppressNextMessageAutoScrollRef.current) {
+        suppressNextMessageAutoScrollRef.current = false;
+        return;
+      }
       if (pendingScrollToUserRef.current) {
         pendingScrollToUserRef.current = false;
         initialScrollDoneRef.current = true;
@@ -1833,11 +1904,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   useEffect(() => {
     setSessionStatsOverride(null);
-  }, [messages.length, contextUsage?.tokens, contextUsage?.percent, contextUsage?.contextWindow]);
+  }, [historyPage?.aggregate, messages.length, contextUsage?.tokens, contextUsage?.percent, contextUsage?.contextWindow]);
 
   return {
     // State
     data, loading, error, activeLeafId, messages, entryIds, streamState,
+    historyPaged: historyPage !== null,
+    hasEarlierMessages: historyPage?.hasMore ?? false,
+    earlierMessageCount: historyPage?.remainingMessages ?? 0,
+    loadingEarlierMessages,
     agentRunning, modelNames, modelList, modelError, modelScopeWarnings, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, thinkingLevel,
     retryInfo, contextUsage, systemPrompt, forkingEntryId,
     isCompacting, compactError, compactResult, currentModel, displayModel, sessionStats,
@@ -1852,7 +1927,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // Actions
     handleSend, handleAbort, handleFork, handleNavigate, handleModelChange,
     handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction,
-    handleRecallQueue,
+    handleRecallQueue, loadEarlierMessages,
     handleBuiltinSlashCommand,
     handleToolPresetChange, handleThinkingLevelChange, loadTools, loadSlashCommands, setActiveLeafId, setData, setMessages,
     dispatch, setAgentRunning, setForkingEntryId,

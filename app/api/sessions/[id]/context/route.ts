@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { resolveSessionPath, buildSessionContext } from "@/lib/session-reader";
+import { windowSessionContext } from "@/lib/session-window";
 
 export async function GET(
   req: Request,
@@ -19,10 +20,18 @@ export async function GET(
     }
 
     const sm = SessionManager.open(filePath);
-    const context = buildSessionContext(sm.getEntries() as never, leafId, {
+    const fullContext = buildSessionContext(sm.getEntries() as never, leafId, {
       deferThinking,
       deferToolResultImages,
     });
+    const turnLimitParam = url.searchParams.get("turnLimit");
+    const context = turnLimitParam === null
+      ? fullContext
+      : windowSessionContext(fullContext, {
+          turnLimit: Number(turnLimitParam),
+          beforeEntryId: url.searchParams.get("before") ?? undefined,
+          deferProcess: url.searchParams.has("deferProcess"),
+        });
 
     return NextResponse.json({ context });
   } catch (error) {

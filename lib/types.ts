@@ -300,9 +300,46 @@ export interface SessionInfo {
   worktreeBranch?: string;
 }
 
+export interface SessionAggregate {
+  userMessages: number;
+  assistantMessages: number;
+  toolCalls: number;
+  toolResults: number;
+  totalMessages: number;
+  tokens: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    total: number;
+  };
+  cost: number;
+}
+
+export interface SessionHistoryPage {
+  /** True when another server page exists before this one. */
+  hasMore: boolean;
+  /** First real entry in this page; pass it as `before` to load the previous page. */
+  beforeEntryId: string | null;
+  /** Number of raw UI messages that precede this page. */
+  remainingMessages: number;
+  totalMessages: number;
+  totalTurns: number;
+  aggregate: SessionAggregate;
+}
+
+export interface DeferredProcessDescriptor {
+  kind: "deferred-process";
+  anchorEntryId: string;
+  messageCount: number;
+  toolCallCount: number;
+}
+
 export interface SessionContext {
   messages: AgentMessage[];
   entryIds: string[]; // parallel to messages — the session entry id for each message
   thinkingLevel: string;
   model: { provider: string; modelId: string } | null;
+  /** Present when history is server-windowed instead of returned in full. */
+  page?: SessionHistoryPage;
 }

@@ -6,6 +6,7 @@ import { normalizeCustomPanelLines, parseAnsiLine } from "@/lib/ansi";
 import { asBracketedPaste, toTerminalKeyData } from "@/lib/terminal-input";
 import { countToolCallBlocks, getAssistantErrorMessage, getDisplayableAssistantBlocks, splitFinalAssistantBlocks } from "@/lib/message-display";
 import { MessageView } from "./MessageView";
+import { DeferredProcessDetails } from "./DeferredProcessDetails";
 import { ChatInput, type ChatInputHandle } from "./ChatInput";
 import { ChatMinimap, useMessageRefs } from "./ChatMinimap";
 import { ExtensionStatusBar } from "./ExtensionStatusBar";
@@ -15,6 +16,7 @@ import { useAudio } from "@/hooks/useAudio";
 import { useDragDrop } from "@/hooks/useDragDrop";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { SessionStatsInfo } from "@/lib/pi-types";
+import { isDeferredProcessMessage } from "@/lib/session-window";
 import {
   captureScrollDistance,
   getNextVisibleCount,
@@ -198,6 +200,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onSessionCreate
 
   const {
     loading, error, messages, entryIds, streamState,
+    historyPaged, hasEarlierMessages, earlierMessageCount, loadingEarlierMessages,
     agentRunning, bashRunning, pendingBash, modelNames, modelList, modelError, modelScopeWarnings, modelThinkingLevels, modelThinkingLevelMaps, toolPreset, thinkingLevel,
     retryInfo, contextUsage, forkingEntryId,
     isCompacting, compactError, compactResult, displayModel: displayModelValue, sessionStats,
@@ -206,11 +209,12 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onSessionCreate
     isAutoModelSelection,
     agentPhase,
     isNew,
+    activeLeafId,
     sessionIdRef, messagesEndRef, scrollContainerRef,
     lastUserMsgRef,
     handleSend, handleAbort, handleFork, handleNavigate, handleModelChange,
     handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction,
-    handleRecallQueue,
+    handleRecallQueue, loadEarlierMessages,
     handleBuiltinSlashCommand,
     handleToolPresetChange, handleThinkingLevelChange, loadSlashCommands,
   } = useAgentSession({
@@ -235,6 +239,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onSessionCreate
   // top, load another page while keeping the scroll position stable.
   const [visibleCount, setVisibleCount] = useState(VISIBLE_PAGE_SIZE);
   const sentinelRef = useRef<HTMLDivElement>(null);
+  const serverHistorySentinelRef = useRef<HTMLDivElement>(null);
   const prevScrollDistanceRef = useRef<number | null>(null);
 
   // IntersectionObserver on the sentinel div at the top of the message list.
@@ -266,6 +271,23 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onSessionCreate
     container.scrollTop = restoreScrollTop(container.scrollHeight, prevScrollDistanceRef.current);
     prevScrollDistanceRef.current = null;
   }, [visibleCount, scrollContainerRef]);
+
+  // Server-windowed sessions start with only the latest complete turns. Once
+  // the user reaches the top, prepend the previous page; the hook restores the
+  // scroll anchor after React commits the new messages.
+  useEffect(() => {
+    const sentinel = serverHistorySentinelRef.current;
+    const container = scrollContainerRef.current;
+    if (!sentinel || !container || !hasEarlierMessages || loadingEarlierMessages) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) void loadEarlierMessages();
+      },
+      { root: container, threshold: 0 },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasEarlierMessages, loadingEarlierMessages, loadEarlierMessages, messages.length, scrollContainerRef]);
   // Push session stats up to AppShell for the top bar.
   // Compare scalar fields to avoid loops from new object identity each render.
   const statsKey = sessionStats
@@ -645,20 +667,43 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onSessionCreate
                   ? withAssistantBlocks(finalAssistant, finalSplit.answerBlocks)
                   : null;
 
-                const processCount = visibleProcessIndices.length + (finalProcessMessage ? 1 : 0);
+                const deferredProcessIndex = visibleProcessIndices.find((processIdx) => isDeferredProcessMessage(messages[processIdx]));
+                const deferredProcess = deferredProcessIndex === undefined
+                  ? null
+                  : messages[deferredProcessIndex];
+                const deferredDescriptor = deferredProcess && isDeferredProcessMessage(deferredProcess)
+                  ? deferredProcess.details
+                  : null;
+                const processCount = deferredDescriptor?.messageCount
+                  ?? (visibleProcessIndices.length + (finalProcessMessage ? 1 : 0));
                 if (processCount > 0) {
                   const processRefIdx = visibleProcessIndices
                     .map((processIdx) => visibleRefIndexByMessage.get(processIdx))
                     .find((value): value is number => typeof value === "number")
                     ?? (finalAnswerMessage ? undefined : visibleRefIndexByMessage.get(finalAssistantIdx));
+                  const processSessionId = session?.id ?? sessionIdRef.current;
                   const processGroup = (
                     <ProcessDetailsGroup
                        messageCount={processCount}
                        t={t}
-                      toolCallCount={countToolCalls(messages, visibleProcessIndices) + countToolCallBlocks(finalSplit.processBlocks)}
+                      toolCallCount={deferredDescriptor?.toolCallCount
+                        ?? (countToolCalls(messages, visibleProcessIndices) + countToolCallBlocks(finalSplit.processBlocks))}
                     >
-                      {visibleProcessIndices.map((processIdx) => renderMessage(processIdx, { attachRef: false, keyPrefix: "process" }))}
-                      {finalProcessMessage && renderMessage(finalAssistantIdx, { attachRef: false, keyPrefix: "process-final", messageOverride: finalProcessMessage, showTimestamp: false })}
+                      {deferredDescriptor && processSessionId ? (
+                        <DeferredProcessDetails
+                          sessionId={processSessionId}
+                          anchorEntryId={deferredDescriptor.anchorEntryId}
+                          leafId={activeLeafId}
+                          modelNames={modelNames}
+                          cwd={messageCwd}
+                          onOpenFile={onOpenFile}
+                        />
+                      ) : (
+                        <>
+                          {visibleProcessIndices.map((processIdx) => renderMessage(processIdx, { attachRef: false, keyPrefix: "process" }))}
+                          {finalProcessMessage && renderMessage(finalAssistantIdx, { attachRef: false, keyPrefix: "process-final", messageOverride: finalProcessMessage, showTimestamp: false })}
+                        </>
+                      )}
                     </ProcessDetailsGroup>
                   );
                   rendered.push(
@@ -679,15 +724,23 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onSessionCreate
                 }
                 idx = endIdx;
               }
-              const { startIndex, hasMore } = getVisibleRenderWindow(rendered.length, visibleCount);
+              const renderWindow = historyPaged
+                ? { startIndex: 0, hasMore: false }
+                : getVisibleRenderWindow(rendered.length, visibleCount);
               return (
                 <>
-                  {hasMore && (
-                     <div ref={sentinelRef} className="py-3 text-center text-xs text-text-muted">
-                       {t("chat.loadEarlier", { count: startIndex })}
+                  {renderWindow.hasMore ? (
+                    <div ref={sentinelRef} className="py-3 text-center text-xs text-text-muted">
+                      {t("chat.loadEarlier", { count: renderWindow.startIndex })}
                     </div>
-                  )}
-                  {rendered.slice(startIndex)}
+                  ) : hasEarlierMessages ? (
+                    <div ref={serverHistorySentinelRef} className="py-3 text-center text-xs text-text-muted">
+                      {loadingEarlierMessages
+                        ? t("i18n.loading")
+                        : t("chat.loadEarlier", { count: earlierMessageCount })}
+                    </div>
+                  ) : null}
+                  {rendered.slice(renderWindow.startIndex)}
                 </>
               );
             })()}
