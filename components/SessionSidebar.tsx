@@ -2,6 +2,7 @@
 
 import { useEffect, useLayoutEffect, useState, useCallback, useRef, type CSSProperties, type ReactNode } from "react";
 import type { SessionInfo } from "@/lib/types";
+import { markSessionViewed } from "@/lib/session-read-client";
 import { useI18n } from "@/hooks/useI18n";
 import { DirectoryPicker } from "./DirectoryPicker";
 import { FileExplorer, type FileExplorerHandle } from "./FileExplorer";
@@ -110,6 +111,7 @@ interface WorktreeState {
 
 const UNREAD_SESSIONS_STORAGE_KEY = "pi-web:unread-session-ids";
 const RUNNING_SESSIONS_POLL_MS = 2500;
+const SESSION_VIEW_HEARTBEAT_MS = 4000;
 
 function loadUnreadSessionIds(): Set<string> {
   if (typeof window === "undefined") return new Set();
@@ -559,6 +561,56 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
       return next;
     });
   }, [selectedSessionId]);
+
+  const selectedSessionRunning = Boolean(selectedSessionId && runningSessionIds.has(selectedSessionId));
+  useEffect(() => {
+    if (!selectedSessionId) return;
+
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let controller: AbortController | null = null;
+    const isActivelyViewing = () => document.visibilityState === "visible" && document.hasFocus();
+    const clearTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+    };
+    const schedule = () => {
+      clearTimer();
+      if (!stopped && selectedSessionRunning && isActivelyViewing()) {
+        timer = setTimeout(() => void pulse(), SESSION_VIEW_HEARTBEAT_MS);
+      }
+    };
+    const pulse = async () => {
+      if (stopped || !isActivelyViewing()) return;
+      const current = new AbortController();
+      controller?.abort();
+      controller = current;
+      await markSessionViewed(selectedSessionId, current.signal);
+      if (controller === current) controller = null;
+      schedule();
+    };
+    const onActivityChange = () => {
+      if (isActivelyViewing()) void pulse();
+      else {
+        clearTimer();
+        controller?.abort();
+        controller = null;
+      }
+    };
+
+    void pulse();
+    document.addEventListener("visibilitychange", onActivityChange);
+    window.addEventListener("focus", onActivityChange);
+    window.addEventListener("blur", onActivityChange);
+    return () => {
+      stopped = true;
+      clearTimer();
+      controller?.abort();
+      document.removeEventListener("visibilitychange", onActivityChange);
+      window.removeEventListener("focus", onActivityChange);
+      window.removeEventListener("blur", onActivityChange);
+    };
+  }, [selectedSessionId, selectedSessionRunning]);
 
   useEffect(() => {
     if (explorerRefreshKey !== undefined) setExplorerKey((k) => k + 1);
