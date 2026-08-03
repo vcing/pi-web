@@ -10,6 +10,12 @@ try {
 } catch { /* package not found, use default */ }
 
 const nextConfig: NextConfig = {
+  // Image prompts pass through proxy.ts. Next otherwise clones only the first
+  // 10MB of the request body, truncating JSON after base64 expansion. The
+  // client/server attachment budget is 20MB decoded (~26.7MB encoded).
+  experimental: {
+    proxyClientMaxBodySize: "32mb",
+  },
   serverExternalPackages: [
     "undici",
     "@earendil-works/pi-coding-agent",

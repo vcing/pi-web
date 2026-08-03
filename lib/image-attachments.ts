@@ -1,4 +1,5 @@
 export const MAX_ATTACHED_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_TOTAL_ATTACHED_IMAGE_BYTES = 20 * 1024 * 1024;
 export const MAX_ATTACHED_IMAGES = 10;
 
 export interface Base64ImageAttachment {
@@ -44,12 +45,17 @@ export function validateAgentImages(value: unknown): string | null {
   if (value.length > MAX_ATTACHED_IMAGES) {
     return `A message can include at most ${MAX_ATTACHED_IMAGES} images`;
   }
+  let totalBytes = 0;
   for (const image of value) {
     if (!image || typeof image !== "object" || (image as { type?: unknown }).type !== "image") {
       return "Each attachment must be an image";
     }
     if (!isBase64ImageWithinLimits(image)) {
       return `Each image must be valid base64 image data of ${MAX_ATTACHED_IMAGE_BYTES / (1024 * 1024)}MB or smaller`;
+    }
+    totalBytes += getBase64DecodedByteLength((image as Base64ImageAttachment).data) ?? 0;
+    if (totalBytes > MAX_TOTAL_ATTACHED_IMAGE_BYTES) {
+      return `Images in one message must total ${MAX_TOTAL_ATTACHED_IMAGE_BYTES / (1024 * 1024)}MB or less`;
     }
   }
   return null;

@@ -7,6 +7,8 @@ import { clearDraft, getDraft, setDraft, type ChatDraftImage } from "@/lib/draft
 import {
   MAX_ATTACHED_IMAGE_BYTES,
   MAX_ATTACHED_IMAGES,
+  MAX_TOTAL_ATTACHED_IMAGE_BYTES,
+  getBase64DecodedByteLength,
   isBase64ImageWithinLimits,
 } from "@/lib/image-attachments";
 import {
@@ -30,7 +32,7 @@ interface ModelOption {
 }
 
 interface Props {
-  onSend: (message: string, images?: AttachedImage[]) => void;
+  onSend: (message: string, images?: AttachedImage[]) => Promise<boolean>;
   onAbort: () => void;
   onSteer?: (message: string, images?: AttachedImage[]) => void;
   onFollowUp?: (message: string, images?: AttachedImage[]) => void;
@@ -205,10 +207,16 @@ function draftImageToAttachedImage(image: ChatDraftImage): AttachedImage {
 }
 
 function draftImagesToAttachedImages(images: ChatDraftImage[] | undefined): AttachedImage[] {
-  return (images ?? [])
-    .filter(isBase64ImageWithinLimits)
-    .slice(0, MAX_ATTACHED_IMAGES)
-    .map(draftImageToAttachedImage);
+  const accepted: AttachedImage[] = [];
+  let totalBytes = 0;
+  for (const image of images ?? []) {
+    if (accepted.length >= MAX_ATTACHED_IMAGES || !isBase64ImageWithinLimits(image)) continue;
+    const bytes = getBase64DecodedByteLength(image.data) ?? 0;
+    if (totalBytes + bytes > MAX_TOTAL_ATTACHED_IMAGE_BYTES) continue;
+    accepted.push(draftImageToAttachedImage(image));
+    totalBytes += bytes;
+  }
+  return accepted;
 }
 
 function revokeImagePreview(image: AttachedImage): void {
@@ -376,6 +384,8 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const valueRef = useRef(value);
   const attachedImagesRef = useRef(attachedImages);
   const pendingImageCountRef = useRef(0);
+  const pendingImageBytesRef = useRef(0);
+  const sendPendingRef = useRef(false);
   valueRef.current = value;
   attachedImagesRef.current = attachedImages;
 
@@ -440,15 +450,30 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
 
   const processImageFiles = useCallback(async (files: File[]) => {
     if (isStreaming) return;
-    const remaining = Math.max(
+    const remainingCount = Math.max(
       0,
       MAX_ATTACHED_IMAGES - attachedImagesRef.current.length - pendingImageCountRef.current,
     );
-    const imageFiles = files
-      .filter((f) => f.type.startsWith("image/") && f.size <= MAX_ATTACHED_IMAGE_BYTES)
-      .slice(0, remaining);
+    const attachedBytes = attachedImagesRef.current.reduce(
+      (total, image) => total + (getBase64DecodedByteLength(image.data) ?? 0),
+      0,
+    );
+    const remainingBytes = Math.max(
+      0,
+      MAX_TOTAL_ATTACHED_IMAGE_BYTES - attachedBytes - pendingImageBytesRef.current,
+    );
+    const imageFiles: File[] = [];
+    let selectedBytes = 0;
+    for (const file of files) {
+      if (imageFiles.length >= remainingCount) break;
+      if (!file.type.startsWith("image/") || file.size > MAX_ATTACHED_IMAGE_BYTES) continue;
+      if (selectedBytes + file.size > remainingBytes) continue;
+      imageFiles.push(file);
+      selectedBytes += file.size;
+    }
     if (!imageFiles.length) return;
     pendingImageCountRef.current += imageFiles.length;
+    pendingImageBytesRef.current += selectedBytes;
     try {
       const newImages = await Promise.all(
         imageFiles.map(
@@ -467,12 +492,25 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
         )
       );
       setAttachedImages((prev) => {
-        const accepted = newImages.slice(0, Math.max(0, MAX_ATTACHED_IMAGES - prev.length));
-        newImages.slice(accepted.length).forEach(revokeImagePreview);
+        let nextBytes = prev.reduce(
+          (total, image) => total + (getBase64DecodedByteLength(image.data) ?? 0),
+          0,
+        );
+        const accepted: AttachedImage[] = [];
+        for (const image of newImages) {
+          const bytes = getBase64DecodedByteLength(image.data) ?? 0;
+          if (prev.length + accepted.length >= MAX_ATTACHED_IMAGES || nextBytes + bytes > MAX_TOTAL_ATTACHED_IMAGE_BYTES) {
+            revokeImagePreview(image);
+            continue;
+          }
+          accepted.push(image);
+          nextBytes += bytes;
+        }
         return [...prev, ...accepted];
       });
     } finally {
       pendingImageCountRef.current -= imageFiles.length;
+      pendingImageBytesRef.current -= selectedBytes;
     }
   }, [isStreaming]);
 
@@ -549,18 +587,27 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
 
   const handleSend = useCallback(async () => {
     const msg = value.trim();
-    if (!msg && !attachedImages.length) return;
-    if (isStreaming) return;
+    if ((!msg && !attachedImages.length) || isStreaming || sendPendingRef.current) return;
+    sendPendingRef.current = true;
     onAudioUnlock?.();
-    if (!attachedImages.length && msg.startsWith("/") && onBuiltinCommand) {
-      const result = await onBuiltinCommand(msg);
-      if (result.handled) {
-        if (!result.error) clearInput();
-        return;
+    try {
+      if (!attachedImages.length && msg.startsWith("/") && onBuiltinCommand) {
+        const result = await onBuiltinCommand(msg);
+        if (result.handled) {
+          if (!result.error) clearInput();
+          return;
+        }
       }
+      // Keep the draft (including images) until the prompt POST is confirmed.
+      // A failed or interrupted upload must never turn a cleared editor into a
+      // mysteriously missing user message.
+      const accepted = await onSend(msg, attachedImages.length ? attachedImages : undefined);
+      if (accepted) clearInput();
+    } catch (error) {
+      console.error("Failed to submit message:", error);
+    } finally {
+      sendPendingRef.current = false;
     }
-    onSend(msg, attachedImages.length ? attachedImages : undefined);
-    clearInput();
   }, [value, attachedImages, isStreaming, onBuiltinCommand, onSend, clearInput, onAudioUnlock]);
 
   const slashQuery = value.startsWith("/") && !/\s/.test(value.slice(1))

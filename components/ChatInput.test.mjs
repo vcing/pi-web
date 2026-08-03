@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -10,6 +11,7 @@ const jiti = createJiti(import.meta.url, {
 });
 const { ChatInput, ModelErrorBanner, ModelScopeWarningBanner, filterModelOptions } = await jiti.import("./ChatInput.tsx");
 const { I18nProvider } = await jiti.import("../hooks/useI18n.tsx");
+const source = await readFile(new URL("./ChatInput.tsx", import.meta.url), "utf8");
 
 test("renders the upstream model error", () => {
   const html = renderToStaticMarkup(
@@ -73,6 +75,17 @@ test("filters model options by name and id", () => {
   assert.equal(filterModelOptions(options, "anthropic/claude").length, 0);
   assert.equal(filterModelOptions(options, "missing").length, 0);
   assert.equal(filterModelOptions(options, "  "), options);
+});
+
+test("clears the editor only after the prompt has been accepted", () => {
+  const sendSource = source.slice(
+    source.indexOf("const handleSend = useCallback"),
+    source.indexOf("const slashQuery"),
+  );
+
+  assert.ok(sendSource.indexOf("await onSend") < sendSource.indexOf("if (accepted) clearInput()"));
+  assert.match(sendSource, /sendPendingRef\.current/);
+  assert.doesNotMatch(sendSource, /onSend\([^;]+;\s*clearInput\(\)/);
 });
 
 test("renders compact errors above the input as a wrapping alert", () => {
