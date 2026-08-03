@@ -24,3 +24,9 @@ test("polls running sessions only while the tab is visible", () => {
   assert.match(source, /document\.visibilityState !== "visible"/);
   assert.match(source, /document\.addEventListener\("visibilitychange", onVisibilityChange\)/);
 });
+
+test("loads a newly running background session into the sidebar", () => {
+  assert.match(source, /const newlyRunning = activeRunning\.filter\(\(id\) => !previous\.has\(id\)\)/);
+  assert.match(source, /const unknownRunning = newlyRunning\.filter\(\(id\) => !knownSessionIds\.has\(id\)\)/);
+  assert.match(source, /completedInBackground\.length > 0 \|\| unknownRunning\.length > 0[\s\S]*?loadSessions\(false\)/);
+});

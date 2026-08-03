@@ -401,11 +401,14 @@ export function AppShell() {
       .catch(() => {});
   }, []);
 
-  // Called by ChatWindow when a new session gets its real id from pi
-  const handleSessionCreated = useCallback((session: SessionInfo) => {
+  // Called by ChatWindow when a new session gets its real id from pi. A
+  // submission may finish after the user has already switched chats; refresh
+  // the sidebar in that case without navigating back to the submitted session.
+  const handleSessionCreated = useCallback((session: SessionInfo, options?: { activate?: boolean }) => {
+    setRefreshKey((k) => k + 1);
+    if (options?.activate === false) return;
     setNewSessionCwd(null);
     setSelectedSession(session);
-    setRefreshKey((k) => k + 1);
     hydrateSelectedSession(session.id);
     router.replace(`?session=${encodeURIComponent(session.id)}`, { scroll: false });
   }, [router, hydrateSelectedSession]);

@@ -140,7 +140,7 @@ export interface UseAgentSessionOptions {
   session: SessionInfo | null;
   newSessionCwd: string | null;
   onAgentEnd?: () => void;
-  onSessionCreated?: (session: SessionInfo) => void;
+  onSessionCreated?: (session: SessionInfo, options?: { activate?: boolean }) => void;
   onSessionForked?: (newSessionId: string) => void;
   modelsRefreshKey?: number;
   chatInputRef?: React.RefObject<ChatInputHandle | null>;
@@ -422,6 +422,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const promptRunIdRef = useRef(0);
   const optimisticUserMessageKeyRef = useRef<string | null>(null);
   const suppressNextMessageAutoScrollRef = useRef(false);
+  const chatActiveRef = useRef(true);
 
   const setToolPresetState = opts.setToolPreset ?? setToolPreset;
 
@@ -609,7 +610,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [setToolPresetState]);
 
-  const promoteNewSession = useCallback((messageCount = 0, firstMessage = "(no messages)") => {
+  const promoteNewSession = useCallback((
+    messageCount = 0,
+    firstMessage = "(no messages)",
+    activate = chatActiveRef.current,
+  ) => {
     const sid = sessionIdRef.current;
     if (!isNew || !newSessionCwd || !sid || newSessionPromotedRef.current) return;
     newSessionPromotedRef.current = true;
@@ -622,7 +627,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       modified: new Date().toISOString(),
       messageCount,
       firstMessage,
-    });
+    }, { activate });
   }, [isNew, newSessionCwd, onSessionCreated]);
 
   const ensureNewSession = useCallback(async () => {
@@ -1342,7 +1347,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
               await sendAgentCommand(sid, { type: "set_model", provider: selectedModel.provider, modelId: selectedModel.modelId });
             }
           }
-          await ensureEventsConnected(sid);
+          // Start SSE first, but never make prompt delivery depend on the
+          // connection handshake. Switching chats unmounts this hook and
+          // closes its EventSource; awaiting SSE before POST used to drop a
+          // freshly submitted message before it reached the server.
+          const eventsReady = ensureEventsConnected(sid).then(
+            () => null,
+            (error: unknown) => error,
+          );
           promptRequestStarted = true;
           await sendAgentCommand(sid, {
             type: "prompt",
@@ -1350,17 +1362,28 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             ...(piImages?.length ? { images: piImages } : {}),
           });
           promoteNewSession(1, message);
+          const eventConnectionError = await eventsReady;
+          if (eventConnectionError) {
+            void waitForPromptSettlement(sid, promptRunId);
+          }
         }
       } else if (session) {
         sentSessionId = session.id;
         void markSessionViewed(session.id);
-        await ensureEventsConnected(session.id);
+        const eventsReady = ensureEventsConnected(session.id).then(
+          () => null,
+          (error: unknown) => error,
+        );
         promptRequestStarted = true;
         await sendAgentCommand(session.id, {
           type: "prompt",
           message,
           ...(piImages?.length ? { images: piImages } : {}),
         });
+        const eventConnectionError = await eventsReady;
+        if (eventConnectionError) {
+          void waitForPromptSettlement(session.id, promptRunId);
+        }
       }
       if (isSlashCommandPrompt && sentSessionId) {
         void waitForPromptSettlement(sentSessionId, promptRunId);
@@ -1781,6 +1804,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   // Load session on mount
   useEffect(() => {
+    chatActiveRef.current = true;
     if (session) {
       sessionIdRef.current = session.id;
       loadSession(session.id, true, true).then((agentState) => {
@@ -1816,6 +1840,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       });
     }
     return () => {
+      chatActiveRef.current = false;
       bashRecoveryIdRef.current += 1;
       cancelEventStreamGrace();
       closeEvents();

@@ -535,22 +535,28 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
   useEffect(() => {
     const previous = previousRunningSessionIdsRef.current;
     const completedInBackground = [...previous].filter((id) => !runningSessionIds.has(id) && id !== selectedSessionId);
-    const newlyRunning = [...runningSessionIds];
+    const activeRunning = [...runningSessionIds];
+    const newlyRunning = activeRunning.filter((id) => !previous.has(id));
+    const knownSessionIds = new Set(allSessions.map((session) => session.id));
+    const unknownRunning = newlyRunning.filter((id) => !knownSessionIds.has(id));
 
-    if (completedInBackground.length > 0 || newlyRunning.length > 0) {
+    if (completedInBackground.length > 0 || activeRunning.length > 0) {
       setUnreadSessionIds((prev) => {
         const next = new Set(prev);
-        newlyRunning.forEach((id) => next.delete(id));
+        activeRunning.forEach((id) => next.delete(id));
         completedInBackground.forEach((id) => next.add(id));
         return next;
       });
     }
-    if (completedInBackground.length > 0) {
+    // A new session can start in a ChatWindow that has just been unmounted by
+    // navigation. Pull it into the sidebar as soon as its first user message
+    // creates the session file instead of waiting for the whole run to finish.
+    if (completedInBackground.length > 0 || unknownRunning.length > 0) {
       loadSessions(false);
     }
 
     previousRunningSessionIdsRef.current = runningSessionIds;
-  }, [runningSessionIds, selectedSessionId, loadSessions]);
+  }, [allSessions, runningSessionIds, selectedSessionId, loadSessions]);
 
   useEffect(() => {
     if (!selectedSessionId) return;

@@ -176,7 +176,11 @@ export class AgentSessionWrapper {
 
   start(): void {
     this.unsubscribe = this.inner.subscribe((event: AgentEvent) => {
-      if (event.type === "agent_end") {
+      const eventMessage = event.message as { role?: string } | undefined;
+      if (
+        event.type === "agent_end"
+        || (event.type === "message_end" && eventMessage?.role === "user")
+      ) {
         invalidateSessionListCache();
       }
       if (IDLE_RESET_EVENT_TYPES.has(event.type)) this.resetIdleTimer();
