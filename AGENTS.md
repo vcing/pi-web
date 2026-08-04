@@ -10,6 +10,13 @@ Typecheck: `node_modules/.bin/tsc --noEmit`
 Lint: `npm run lint`  
 **Never run `next build` during dev** — pollutes `.next/` and breaks `npm run dev`.
 
+## Production Restart Safety
+
+- Production is managed by the `com.vcing.pi-web` LaunchAgent. Restart it only with the documented direct `kickstart -k` command; a dropped current request and browser reconnect are expected.
+- **Never use `launchctl submit` for candidate servers, deployments, delayed restarts, polling restarts, or “one-shot” jobs.** Submitted jobs have been inferred as KeepAlive and repeatedly restarted production, causing intermittent 502s.
+- Do not substitute `nohup`, detached/background shells, `at`, or another delayed mechanism. Finish the response first, then restart directly in the next turn if necessary.
+- Before diagnosing an application crash, check for submitted/restart/deploy/candidate launchd jobs. A SIGTERM caused by `kickstart -k` is not a pi-web crash.
+
 ---
 
 ## Architecture
