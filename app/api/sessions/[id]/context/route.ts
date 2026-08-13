@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { resolveSessionPath, buildSessionContext } from "@/lib/session-reader";
 import { getRpcSession } from "@/lib/rpc-manager";
+import { windowSessionContext } from "@/lib/session-window";
 
 export async function GET(
   req: Request,
@@ -11,7 +12,7 @@ export async function GET(
   const url = new URL(req.url);
   const leafId = url.searchParams.get("leafId") ?? undefined;
   const deferThinking = url.searchParams.has("deferThinking");
-  const deferToolResultImages = url.searchParams.has("deferMedia");
+  const deferMedia = url.searchParams.has("deferMedia");
 
   try {
     const rpc = getRpcSession(id);
@@ -22,10 +23,19 @@ export async function GET(
     }
 
     const sm = liveRpc?.inner.sessionManager ?? SessionManager.open(filePath!);
-    const context = buildSessionContext(sm.getEntries() as never, leafId, {
+    const fullContext = buildSessionContext(sm.getEntries() as never, leafId, {
       deferThinking,
-      deferToolResultImages,
+      deferToolResultImages: deferMedia,
+      deferImages: deferMedia,
     });
+    const turnLimitParam = url.searchParams.get("turnLimit");
+    const context = turnLimitParam === null
+      ? fullContext
+      : windowSessionContext(fullContext, {
+          turnLimit: Number(turnLimitParam),
+          beforeEntryId: url.searchParams.get("before") ?? undefined,
+          deferProcess: url.searchParams.has("deferProcess"),
+        });
 
     return NextResponse.json({ context });
   } catch (error) {

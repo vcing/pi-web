@@ -213,6 +213,7 @@ export const enLocale: LocalePlugin = {
     "chat.send": "Send",
     "chat.attachImage": "Attach image",
     "chat.previewImage": "Preview image",
+    "chat.uploadingImages": "Uploading {count} image(s) to OSS…",
     "chat.filterModels": "Filter models…",
     "chat.noMatchingModels": "No matching models",
     "chat.moreControls": "More controls",

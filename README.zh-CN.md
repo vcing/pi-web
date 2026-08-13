@@ -58,6 +58,8 @@ pi-web -p 8080 -H 0.0.0.0 --no-open
 
 ### 远程访问
 
+设置 `PI_WEB_PASSWORD` 后，网页和所有 API 端点都会受到保护。浏览器会跳转到密码登录页，API 客户端则仍可使用 HTTP Basic Auth，用户名固定为 `pi`。浏览器认证成功后，Pi Web 会保存一个有效期为 30 天的安全 HttpOnly 会话 Cookie，避免手机浏览器清除内存中的 Basic Auth 缓存后反复要求输入密码。修改 `PI_WEB_PASSWORD` 会使已有会话 Cookie 失效。未设置或设置为空值时不启用认证。
+
 监听非回环地址会暴露一个可执行高权限操作的智能体。在可信局域网中使用时，请设置足够长的随机密码：
 
 ```bash

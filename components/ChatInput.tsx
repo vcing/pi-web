@@ -16,8 +16,12 @@ import {
 import {
   MAX_ATTACHED_IMAGE_BYTES,
   MAX_ATTACHED_IMAGES,
+  MAX_TOTAL_ATTACHED_IMAGE_BYTES,
+  getImageAttachmentByteLength,
   isBase64ImageWithinLimits,
+  isImageAttachmentWithinLimits,
 } from "@/lib/image-attachments";
+import { getOssImagePreviewPath, isOssImageMarker } from "@/lib/oss-image-ref";
 import {
   buildEntriesFromFiles, buildAtInsertText, extractAtQuery, filterFileEntries,
   type AtQueryMatch, type FileIndexEntry,
@@ -28,9 +32,10 @@ import { useI18n } from "@/hooks/useI18n";
 import type { ToolPreset } from "@/lib/tool-presets";
 
 export interface AttachedImage {
-  data: string;   // base64, no prefix
+  /** Inline base64 for legacy drafts, or a compact OSS image marker. */
+  data: string;
   mimeType: string;
-  previewUrl: string; // object URL for display
+  previewUrl: string;
 }
 
 interface ModelOption {
@@ -238,15 +243,57 @@ function imageToDraftImage(image: AttachedImage): ChatDraftImage {
 function draftImageToAttachedImage(image: ChatDraftImage): AttachedImage {
   return {
     ...image,
-    previewUrl: `data:${image.mimeType};base64,${image.data}`,
+    previewUrl: isOssImageMarker(image.data)
+      ? getOssImagePreviewPath(image.data)
+      : `data:${image.mimeType};base64,${image.data}`,
   };
 }
 
 function draftImagesToAttachedImages(images: ChatDraftImage[] | undefined): AttachedImage[] {
-  return (images ?? [])
-    .filter(isBase64ImageWithinLimits)
-    .slice(0, MAX_ATTACHED_IMAGES)
-    .map(draftImageToAttachedImage);
+  const accepted: AttachedImage[] = [];
+  let totalBytes = 0;
+  for (const image of images ?? []) {
+    if (accepted.length >= MAX_ATTACHED_IMAGES || !isImageAttachmentWithinLimits(image)) continue;
+    const bytes = getImageAttachmentByteLength(image) ?? 0;
+    if (totalBytes + bytes > MAX_TOTAL_ATTACHED_IMAGE_BYTES) continue;
+    accepted.push(draftImageToAttachedImage(image));
+    totalBytes += bytes;
+  }
+  return accepted;
+}
+
+interface OssPresignResponse {
+  uploadUrl?: string;
+  uploadHeaders?: Record<string, string>;
+  marker?: string;
+  error?: string;
+}
+
+async function uploadImageToOss(file: File): Promise<AttachedImage> {
+  const presignResponse = await fetch("/api/attachments/oss/presign", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ fileName: file.name, mimeType: file.type, size: file.size }),
+  });
+  const presign = await presignResponse.json().catch(() => ({})) as OssPresignResponse;
+  if (!presignResponse.ok || !presign.uploadUrl || !presign.marker) {
+    throw new Error(presign.error ?? `Could not prepare OSS upload (HTTP ${presignResponse.status})`);
+  }
+
+  const uploadResponse = await fetch(presign.uploadUrl, {
+    method: "PUT",
+    headers: presign.uploadHeaders,
+    body: file,
+  });
+  if (!uploadResponse.ok) {
+    throw new Error(`OSS image upload failed (HTTP ${uploadResponse.status})`);
+  }
+
+  return {
+    data: presign.marker,
+    mimeType: file.type,
+    previewUrl: URL.createObjectURL(file),
+  };
 }
 
 export function canRestoreUserMessage(
@@ -643,25 +690,25 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     if (!imageFiles.length) return;
     pendingImageCountRef.current += imageFiles.length;
     try {
-      const newImages = await Promise.all(
-        imageFiles.map(
-          (file) =>
-            new Promise<AttachedImage>((resolve, reject) => {
-              const reader = new FileReader();
-              reader.onload = () => {
-                const result = reader.result as string;
-                // result is "data:<mime>;base64,<data>"
-                const base64 = result.split(",")[1];
-                resolve({ data: base64, mimeType: file.type, previewUrl: URL.createObjectURL(file) });
-              };
-              reader.onerror = reject;
-              reader.readAsDataURL(file);
-            })
-        )
-      );
+      const results = await Promise.allSettled(imageFiles.map(uploadImageToOss));
+      const newImages = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+      results.forEach((result) => {
+        if (result.status === "rejected") {
+          console.error("Failed to upload image to OSS:", result.reason);
+        }
+      });
       setAttachedImages((prev) => {
-        const accepted = newImages.slice(0, Math.max(0, MAX_ATTACHED_IMAGES - prev.length));
-        newImages.slice(accepted.length).forEach(revokeImagePreview);
+        const accepted: AttachedImage[] = [];
+        let nextBytes = prev.reduce((total, image) => total + (getImageAttachmentByteLength(image) ?? 0), 0);
+        for (const image of newImages) {
+          const bytes = getImageAttachmentByteLength(image) ?? 0;
+          if (prev.length + accepted.length >= MAX_ATTACHED_IMAGES || nextBytes + bytes > MAX_TOTAL_ATTACHED_IMAGE_BYTES) {
+            revokeImagePreview(image);
+            continue;
+          }
+          accepted.push(image);
+          nextBytes += bytes;
+        }
         const next = [...prev, ...accepted];
         attachedImagesRef.current = next;
         return next;

@@ -2,6 +2,7 @@
 
 import { useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef, type CSSProperties, type ReactNode } from "react";
 import type { SessionInfo } from "@/lib/types";
+import { markSessionViewed } from "@/lib/session-read-client";
 import { loadExplorerOpen, saveExplorerOpen } from "@/lib/file-explorer-state";
 import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
 import { skillExpansionToCommand } from "@/lib/slash-display";
@@ -16,6 +17,8 @@ declare global {
     };
   }
 }
+
+const SESSION_VIEW_HEARTBEAT_MS = 4000;
 
 function ToolbarIconButton({
   onClick,
@@ -586,6 +589,56 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
       return next;
     });
   }, [selectedSessionId]);
+
+  const selectedSessionRunning = Boolean(selectedSessionId && runningSessionIds.has(selectedSessionId));
+  useEffect(() => {
+    if (!selectedSessionId) return;
+
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let controller: AbortController | null = null;
+    const isActivelyViewing = () => document.visibilityState === "visible" && document.hasFocus();
+    const clearTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+    };
+    const schedule = () => {
+      clearTimer();
+      if (!stopped && selectedSessionRunning && isActivelyViewing()) {
+        timer = setTimeout(() => void pulse(), SESSION_VIEW_HEARTBEAT_MS);
+      }
+    };
+    const pulse = async () => {
+      if (stopped || !isActivelyViewing()) return;
+      const current = new AbortController();
+      controller?.abort();
+      controller = current;
+      await markSessionViewed(selectedSessionId, current.signal);
+      if (controller === current) controller = null;
+      schedule();
+    };
+    const onActivityChange = () => {
+      if (isActivelyViewing()) void pulse();
+      else {
+        clearTimer();
+        controller?.abort();
+        controller = null;
+      }
+    };
+
+    void pulse();
+    document.addEventListener("visibilitychange", onActivityChange);
+    window.addEventListener("focus", onActivityChange);
+    window.addEventListener("blur", onActivityChange);
+    return () => {
+      stopped = true;
+      clearTimer();
+      controller?.abort();
+      document.removeEventListener("visibilitychange", onActivityChange);
+      window.removeEventListener("focus", onActivityChange);
+      window.removeEventListener("blur", onActivityChange);
+    };
+  }, [selectedSessionId, selectedSessionRunning]);
 
   useEffect(() => {
     if (explorerRefreshKey !== undefined) setExplorerKey((k) => k + 1);

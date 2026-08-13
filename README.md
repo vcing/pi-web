@@ -56,6 +56,8 @@ pi-web -p 8080 -H 0.0.0.0 --no-open
 
 ### Remote Access
 
+Set `PI_WEB_PASSWORD` to protect the web interface and every API endpoint. Browsers are redirected to a password form, while API clients can continue to use HTTP Basic Auth with the fixed username `pi`. After successful browser authentication, Pi Web stores a secure, HTTP-only session cookie for 30 days so mobile browsers do not require the password again after their in-memory Basic Auth cache is cleared. Changing `PI_WEB_PASSWORD` invalidates existing session cookies. Leaving the variable unset or empty disables authentication.
+
 Binding to a non-loopback address exposes an agent that can execute high-privilege actions. On a trusted LAN, require a long random password:
 
 ```bash

@@ -14,6 +14,7 @@ import { sessionPathKey } from "@/lib/session-path";
 import { getRpcSession } from "@/lib/rpc-manager";
 import { projectTreeForResponse } from "@/lib/project-tree";
 import { computeSessionTotalActiveMs } from "@/lib/session-timing";
+import { windowSessionContext } from "@/lib/session-window";
 
 export async function GET(
   req: Request,
@@ -35,8 +36,20 @@ export async function GET(
     const tree = projectTreeForResponse(sm.getTree());
     const searchParams = new URL(req.url).searchParams;
     const deferThinking = searchParams.has("deferThinking");
-    const deferToolResultImages = searchParams.has("deferMedia");
-    const context = buildSessionContext(entries as never, leafId, { deferThinking, deferToolResultImages });
+    const deferMedia = searchParams.has("deferMedia");
+    const fullContext = buildSessionContext(entries as never, leafId, {
+      deferThinking,
+      deferToolResultImages: deferMedia,
+      deferImages: deferMedia,
+    });
+    const turnLimitParam = searchParams.get("turnLimit");
+    const context = turnLimitParam === null
+      ? fullContext
+      : windowSessionContext(fullContext, {
+          turnLimit: Number(turnLimitParam),
+          beforeEntryId: searchParams.get("before") ?? undefined,
+          deferProcess: searchParams.has("deferProcess"),
+        });
     const totalActiveMs = computeSessionTotalActiveMs(entries);
 
     const header = sm.getHeader();
@@ -52,10 +65,10 @@ export async function GET(
       name: sm.getSessionName(),
       created: header.timestamp,
       modified,
-      messageCount: context.messages.length,
-      firstMessage: context.messages.find((m) => m.role === "user")
+      messageCount: fullContext.messages.length,
+      firstMessage: fullContext.messages.find((m) => m.role === "user")
         ? (() => {
-            const msg = context.messages.find((m) => m.role === "user")!;
+            const msg = fullContext.messages.find((m) => m.role === "user")!;
             const c = (msg as { content: unknown }).content;
             return typeof c === "string" ? c : (Array.isArray(c) ? (c.find((b: { type: string }) => b.type === "text") as { text: string } | undefined)?.text ?? "" : "") || "(no messages)";
           })()
