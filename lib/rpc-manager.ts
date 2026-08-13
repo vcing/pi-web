@@ -5,6 +5,11 @@ import { randomUUID } from "crypto";
 import { existsSync, realpathSync, writeFileSync } from "fs";
 import { resolve } from "path";
 import { validateAgentImages } from "./image-attachments";
+import {
+  installOssImageProviderSupport,
+  registerOssReadToolImagePersistence,
+} from "./oss-image-provider";
+import { verifyOssImageAttachments } from "./oss-storage";
 import { invalidateModelsCache } from "./models-cache";
 import { resolveVisibleModels, selectInitialModelScope } from "./model-scope";
 import { cacheSessionPath, invalidateSessionListCache } from "./session-reader";
@@ -348,6 +353,7 @@ export class AgentSessionWrapper {
     if (type === "prompt" || type === "steer" || type === "follow_up") {
       const imageError = validateAgentImages(command.images);
       if (imageError) throw new Error(imageError);
+      await verifyOssImageAttachments(command.images);
     }
 
     switch (type) {
@@ -1218,6 +1224,13 @@ export async function startRpcSession(
     const services = await createAgentSessionServices({
       cwd: sessionCwd,
       agentDir,
+      resourceLoaderOptions: {
+        extensionFactories: [{
+          name: "pi-web-oss-read-images",
+          hidden: true,
+          factory: registerOssReadToolImagePersistence,
+        }],
+      },
       ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
     });
     const scope = await resolveVisibleModels(
@@ -1244,6 +1257,7 @@ export async function startRpcSession(
       ...(initial.scopedModels.length > 0 ? { scopedModels: initial.scopedModels } : {}),
       ...(toolsOption !== undefined ? { tools: toolsOption } : {}),
     });
+    installOssImageProviderSupport(inner);
 
     const persistedPreferences = await persistExplicitStartupPreferences(
       services.settingsManager,

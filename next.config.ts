@@ -18,6 +18,7 @@ const nextConfig: NextConfig = {
   },
   serverExternalPackages: [
     "undici",
+    "ali-oss",
     "@earendil-works/pi-coding-agent",
     "@earendil-works/pi-agent-core",
     "@earendil-works/pi-ai",

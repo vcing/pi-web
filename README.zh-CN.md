@@ -40,7 +40,7 @@ PI_WEB_PASSWORD='足够长的随机密码' pi-web  # 启用 Basic Auth（用户�
 PI_WEB_NO_OPEN=1 pi-web         # 适用于后台服务或开机自启
 ```
 
-设置 `PI_WEB_PASSWORD` 后，网页和所有 API 端点都会启用 HTTP Basic Auth，用户名固定为 `pi`。未设置或设置为空值时不启用认证。
+设置 `PI_WEB_PASSWORD` 后，网页和所有 API 端点都会受到保护。浏览器会跳转到密码登录页，API 客户端则仍可使用 HTTP Basic Auth，用户名固定为 `pi`。浏览器认证成功后，Pi Web 会保存一个有效期为 30 天的安全 HttpOnly 会话 Cookie，避免手机浏览器清除内存中的 Basic Auth 缓存后反复要求输入密码。修改 `PI_WEB_PASSWORD` 会使已有会话 Cookie 失效。未设置或设置为空值时不启用认证。
 
 Pi Web 可以调用高权限智能体。Basic Auth 不会加密传输中的密码，因此不要把明文 HTTP 暴露到互联网。远程访问时应使用可信反向代理提供 HTTPS，或通过可信 VPN 访问。
 API 请求仅接受 loopback 名称、IP 字面量、当前监听主机名，以及 `PI_WEB_ALLOWED_HOSTS` 中以逗号分隔的精确主机名。可信反向代理使用不同的外部主机名时，请配置该变量。

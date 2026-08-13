@@ -131,8 +131,12 @@ export async function GET(
     const tree = projectTreeForResponse(sm.getTree());
     const searchParams = new URL(req.url).searchParams;
     const deferThinking = searchParams.has("deferThinking");
-    const deferToolResultImages = searchParams.has("deferMedia");
-    const fullContext = buildSessionContext(entries, leafId, { deferThinking, deferToolResultImages });
+    const deferMedia = searchParams.has("deferMedia");
+    const fullContext = buildSessionContext(entries, leafId, {
+      deferThinking,
+      deferToolResultImages: deferMedia,
+      deferImages: deferMedia,
+    });
     const turnLimitParam = searchParams.get("turnLimit");
     const context = turnLimitParam === null
       ? fullContext

@@ -5,29 +5,43 @@ import {
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { closeSync, openSync, readSync } from "fs";
-import { normalize as normalizePath } from "path";
+import { join, normalize as normalizePath } from "path";
 import type { AgentMessage, SessionEntry, SessionHeader, SessionInfo, SessionContext } from "./types";
-import type { SessionEntry as PiSessionEntry, SessionInfo as PiSessionInfo } from "@earendil-works/pi-coding-agent";
+import type { SessionEntry as PiSessionEntry } from "@earendil-works/pi-coding-agent";
 import { normalizeToolCalls } from "./normalize";
+import { IncrementalSessionIndex } from "./session-index";
+import { isOssImageMarker } from "./oss-image-ref.ts";
+import { deferBase64ImagesInMessage } from "./session-media";
 import { sessionPathKey } from "./session-path";
 import { resolveProject, type ProjectInfo } from "./worktree";
 
 export { getAgentDir };
 
+function getSessionMetadataIndex(): IncrementalSessionIndex {
+  const rootDir = join(getAgentDir(), "sessions");
+  if (
+    !globalThis.__piSessionMetadataIndex
+    || globalThis.__piSessionMetadataIndex.rootDir !== normalizePath(rootDir)
+  ) {
+    globalThis.__piSessionMetadataIndex = new IncrementalSessionIndex(rootDir);
+  }
+  return globalThis.__piSessionMetadataIndex;
+}
+
 async function loadAllSessions(): Promise<SessionInfo[]> {
-  const piSessions: PiSessionInfo[] = await SessionManager.listAll();
+  const indexedSessions = await getSessionMetadataIndex().listAll();
   const pathToId = new Map<string, string>();
-  for (const s of piSessions) pathToId.set(sessionPathKey(s.path), s.id);
+  for (const s of indexedSessions) pathToId.set(sessionPathKey(s.path), s.id);
 
   // Resolve each unique cwd to its project root (main repo shared by all
   // worktrees). resolveProject caches per-cwd, so this is cheap after warmup.
-  const uniqueCwds = [...new Set(piSessions.map((s) => s.cwd).filter(Boolean))];
+  const uniqueCwds = [...new Set(indexedSessions.map((s) => s.cwd).filter(Boolean))];
   const projectByCwd = new Map<string, ProjectInfo>();
   await Promise.all(uniqueCwds.map(async (cwd) => {
     projectByCwd.set(cwd, await resolveProject(cwd));
   }));
 
-  return piSessions.map((s) => {
+  return indexedSessions.map((s) => {
     cacheSessionPath(s.id, s.path);
     const project = s.cwd ? projectByCwd.get(s.cwd) : undefined;
     return {
@@ -87,6 +101,7 @@ export async function listAllSessions(): Promise<SessionInfo[]> {
 declare global {
   var __piSessionPathCache: Map<string, string> | undefined;
   var __piPathToSessionIdCache: Map<string, string> | undefined;
+  var __piSessionMetadataIndex: IncrementalSessionIndex | undefined;
   var __piSessionListPromise: Promise<SessionInfo[]> | undefined;
   var __piSessionListPromiseGeneration: number | undefined;
   var __piSessionListGeneration: number | undefined;
@@ -204,7 +219,7 @@ export function getSessionEntries(filePath: string): SessionEntry[] {
 export function buildSessionContext(
   entries: SessionEntry[],
   leafId?: string | null,
-  options: { deferThinking?: boolean; deferToolResultImages?: boolean } = {},
+  options: { deferThinking?: boolean; deferToolResultImages?: boolean; deferImages?: boolean } = {},
 ): SessionContext {
   const byId = new Map<string, SessionEntry>();
   for (const e of entries) byId.set(e.id, e);
@@ -260,7 +275,7 @@ function base64ImageInfo(block: unknown): { bytes: number; mime?: string } | nul
     data = block.source.data;
     mime = typeof block.source.media_type === "string" ? block.source.media_type : undefined;
   }
-  if (!data) return null;
+  if (!data || isOssImageMarker(data)) return null;
 
   const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
   return { bytes: Math.max(0, Math.floor(data.length * 3 / 4) - padding), mime };
@@ -294,8 +309,12 @@ function omitToolResultBase64Images(message: AgentMessage): AgentMessage {
 // Returns null for entries that do not map to chat history (metadata, non-message types).
 function entryToUiMessage(
   entry: SessionEntry,
-  options: { deferThinking?: boolean; deferToolResultImages?: boolean },
+  options: { deferThinking?: boolean; deferToolResultImages?: boolean; deferImages?: boolean },
 ): AgentMessage | null {
+  const prepareMessage = (message: AgentMessage): AgentMessage => {
+    return options.deferImages ? deferBase64ImagesInMessage(message) : message;
+  };
+
   // Supported message roles: user, assistant, toolResult, bashExecution.
   // bashExecution messages enter the case "message" branch (entry.type === "message").
   // The early return at line below ("!options.deferThinking || message.role !== "assistant"")
@@ -306,15 +325,15 @@ function entryToUiMessage(
       const message = options.deferToolResultImages
         ? omitToolResultBase64Images(normalizeToolCalls(entry.message))
         : normalizeToolCalls(entry.message);
-      if (!options.deferThinking || message.role !== "assistant") return message;
-      return {
+      if (!options.deferThinking || message.role !== "assistant") return prepareMessage(message);
+      return prepareMessage({
         ...message,
         content: message.content.map((block) => (
           block.type === "thinking" && block.thinking.trim() !== ""
             ? { ...block, thinking: "", deferred: true }
             : block
         )),
-      };
+      });
     }
     case "compaction":
       return {
@@ -330,20 +349,20 @@ function entryToUiMessage(
       };
     case "branch_summary":
       if (!entry.summary) return null;
-      return {
+      return prepareMessage({
         role: "user",
         content: `*The conversation briefly explored another branch and returned with this summary:*\n\n${entry.summary}`,
         timestamp: parseEntryTimestamp(entry.timestamp),
-      };
+      });
     case "custom_message":
-      return {
+      return prepareMessage({
         role: "custom",
         customType: entry.customType,
         content: entry.content,
         display: entry.display,
         details: entry.details,
         timestamp: parseEntryTimestamp(entry.timestamp),
-      };
+      });
     default:
       return null;
   }

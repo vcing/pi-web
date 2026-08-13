@@ -2,9 +2,16 @@ import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
-interface BarkConfig {
+interface BarkDevice {
   server: string;
   deviceKey: string;
+  enabled?: boolean;
+}
+
+interface BarkConfig {
+  devices?: BarkDevice[];
+  server?: string;
+  deviceKey?: string;
   enabled?: boolean;
 }
 
@@ -29,10 +36,46 @@ interface PiWebViewState {
 
 export interface MarkSessionViewedResult {
   notificationDeleted: boolean;
+  notificationsDeleted: number;
 }
 
 const STATE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 let mutationQueue: Promise<unknown> = Promise.resolve();
+
+export function getBarkDevices(config: BarkConfig): BarkDevice[] {
+  const candidates: unknown[] = Array.isArray(config.devices) ? config.devices : [config];
+  const devices: BarkDevice[] = [];
+  const seen = new Set<string>();
+
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== "object") continue;
+    const value = candidate as Partial<BarkDevice>;
+    if (value.enabled === false || typeof value.server !== "string" || typeof value.deviceKey !== "string") continue;
+    const server = value.server.trim().replace(/\/+$/, "");
+    const deviceKey = value.deviceKey.trim();
+    if (!server || !deviceKey) continue;
+    try {
+      const url = new URL(server);
+      if (url.protocol !== "https:" && url.protocol !== "http:") continue;
+    } catch {
+      continue;
+    }
+    const identity = `${server}\n${deviceKey}`;
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    devices.push({ server, deviceKey });
+  }
+
+  return devices;
+}
+
+function barkDeviceHost(device: BarkDevice): string {
+  try {
+    return new URL(device.server).host;
+  } catch {
+    return "invalid server";
+  }
+}
 
 function paths() {
   const agentDir = getAgentDir();
@@ -69,16 +112,21 @@ function pruneState(state: PiWebViewState, now: number): void {
   }
 }
 
-async function deleteBarkNotification(config: BarkConfig, notificationId: string): Promise<void> {
-  const response = await fetch(`${config.server.replace(/\/$/, "")}/${encodeURIComponent(config.deviceKey)}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "User-Agent": "pi-web-bark-read/1.0",
-    },
-    body: JSON.stringify({ id: notificationId, delete: "1" }),
-    signal: AbortSignal.timeout(10_000),
-  });
+async function deleteBarkNotification(device: BarkDevice, notificationId: string): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(`${device.server}/${encodeURIComponent(device.deviceKey)}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "pi-web-bark-read/1.0",
+      },
+      body: JSON.stringify({ id: notificationId, delete: "1" }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    throw new Error(`Bark delete request failed for ${barkDeviceHost(device)}`);
+  }
 
   let result: { code?: number; message?: string } | null = null;
   try {
@@ -87,8 +135,23 @@ async function deleteBarkNotification(config: BarkConfig, notificationId: string
     // HTTP status below still catches non-JSON failures.
   }
   if (!response.ok || (result?.code !== undefined && result.code !== 200)) {
-    throw new Error(`Bark delete failed (${response.status}${result?.message ? `: ${result.message}` : ""})`);
+    throw new Error(`Bark delete failed for ${barkDeviceHost(device)} (${response.status}${result?.message ? `: ${result.message}` : ""})`);
   }
+}
+
+async function deleteBarkNotifications(devices: BarkDevice[], notificationId: string): Promise<number> {
+  const results = await Promise.allSettled(
+    devices.map((device) => deleteBarkNotification(device, notificationId)),
+  );
+  const failures = results.flatMap((result, index) =>
+    result.status === "rejected"
+      ? [`${index + 1}:${result.reason instanceof Error ? result.reason.message : "unknown error"}`]
+      : [],
+  );
+  if (failures.length > 0) {
+    throw new Error(`Bark delete failed on ${failures.length}/${devices.length} device(s): ${failures.join("; ")}`);
+  }
+  return devices.length;
 }
 
 async function markSessionViewedInternal(sessionId: string): Promise<MarkSessionViewedResult> {
@@ -117,22 +180,23 @@ async function markSessionViewedInternal(sessionId: string): Promise<MarkSession
   const assignment = barkState?.sessions?.[sessionId];
   const notifiedAt = assignment?.lastNotifiedAt;
   const notificationId = assignment?.iconId ? `pi-${assignment.iconId}` : null;
+  const devices = config ? getBarkDevices(config) : [];
 
   if (
-    !config?.server
-    || !config.deviceKey
+    !config
+    || devices.length === 0
     || config.enabled === false
     || !notificationId
     || !notifiedAt
     || Date.parse(notifiedAt) <= Date.parse(entry.lastClearedNotificationAt ?? "")
   ) {
-    return { notificationDeleted: false };
+    return { notificationDeleted: false, notificationsDeleted: 0 };
   }
 
-  await deleteBarkNotification(config, notificationId);
+  const notificationsDeleted = await deleteBarkNotifications(devices, notificationId);
   entry.lastClearedNotificationAt = notifiedAt;
   await writeJsonSecure(viewStatePath, state);
-  return { notificationDeleted: true };
+  return { notificationDeleted: true, notificationsDeleted };
 }
 
 /** Serialize heartbeat state mutations inside the pi-web server process. */

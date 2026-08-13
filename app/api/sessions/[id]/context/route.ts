@@ -11,7 +11,7 @@ export async function GET(
   const url = new URL(req.url);
   const leafId = url.searchParams.get("leafId") ?? undefined;
   const deferThinking = url.searchParams.has("deferThinking");
-  const deferToolResultImages = url.searchParams.has("deferMedia");
+  const deferMedia = url.searchParams.has("deferMedia");
 
   try {
     const filePath = await resolveSessionPath(id);
@@ -22,7 +22,8 @@ export async function GET(
     const sm = SessionManager.open(filePath);
     const fullContext = buildSessionContext(sm.getEntries() as never, leafId, {
       deferThinking,
-      deferToolResultImages,
+      deferToolResultImages: deferMedia,
+      deferImages: deferMedia,
     });
     const turnLimitParam = url.searchParams.get("turnLimit");
     const context = turnLimitParam === null

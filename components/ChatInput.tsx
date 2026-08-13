@@ -8,9 +8,10 @@ import {
   MAX_ATTACHED_IMAGE_BYTES,
   MAX_ATTACHED_IMAGES,
   MAX_TOTAL_ATTACHED_IMAGE_BYTES,
-  getBase64DecodedByteLength,
-  isBase64ImageWithinLimits,
+  getImageAttachmentByteLength,
+  isImageAttachmentWithinLimits,
 } from "@/lib/image-attachments";
+import { getOssImagePreviewPath, isOssImageMarker } from "@/lib/oss-image-ref";
 import {
   buildEntriesFromFiles, buildAtInsertText, extractAtQuery, filterFileEntries,
   type AtQueryMatch, type FileIndexEntry,
@@ -20,9 +21,10 @@ import { useIsMobile } from "@/hooks/useIsMobile";
 import { useI18n } from "@/hooks/useI18n";
 
 export interface AttachedImage {
-  data: string;   // base64, no prefix
+  /** Inline base64 for legacy drafts, or a compact OSS image marker. */
+  data: string;
   mimeType: string;
-  previewUrl: string; // object URL for display
+  previewUrl: string;
 }
 
 interface ModelOption {
@@ -202,7 +204,9 @@ function imageToDraftImage(image: AttachedImage): ChatDraftImage {
 function draftImageToAttachedImage(image: ChatDraftImage): AttachedImage {
   return {
     ...image,
-    previewUrl: `data:${image.mimeType};base64,${image.data}`,
+    previewUrl: isOssImageMarker(image.data)
+      ? getOssImagePreviewPath(image.data)
+      : `data:${image.mimeType};base64,${image.data}`,
   };
 }
 
@@ -210,13 +214,47 @@ function draftImagesToAttachedImages(images: ChatDraftImage[] | undefined): Atta
   const accepted: AttachedImage[] = [];
   let totalBytes = 0;
   for (const image of images ?? []) {
-    if (accepted.length >= MAX_ATTACHED_IMAGES || !isBase64ImageWithinLimits(image)) continue;
-    const bytes = getBase64DecodedByteLength(image.data) ?? 0;
+    if (accepted.length >= MAX_ATTACHED_IMAGES || !isImageAttachmentWithinLimits(image)) continue;
+    const bytes = getImageAttachmentByteLength(image) ?? 0;
     if (totalBytes + bytes > MAX_TOTAL_ATTACHED_IMAGE_BYTES) continue;
     accepted.push(draftImageToAttachedImage(image));
     totalBytes += bytes;
   }
   return accepted;
+}
+
+interface OssPresignResponse {
+  uploadUrl?: string;
+  uploadHeaders?: Record<string, string>;
+  marker?: string;
+  error?: string;
+}
+
+async function uploadImageToOss(file: File): Promise<AttachedImage> {
+  const presignResponse = await fetch("/api/attachments/oss/presign", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ fileName: file.name, mimeType: file.type, size: file.size }),
+  });
+  const presign = await presignResponse.json().catch(() => ({})) as OssPresignResponse;
+  if (!presignResponse.ok || !presign.uploadUrl || !presign.marker) {
+    throw new Error(presign.error ?? `Could not prepare OSS upload (HTTP ${presignResponse.status})`);
+  }
+
+  const uploadResponse = await fetch(presign.uploadUrl, {
+    method: "PUT",
+    headers: presign.uploadHeaders,
+    body: file,
+  });
+  if (!uploadResponse.ok) {
+    throw new Error(`OSS image upload failed (HTTP ${uploadResponse.status})`);
+  }
+
+  return {
+    data: presign.marker,
+    mimeType: file.type,
+    previewUrl: URL.createObjectURL(file),
+  };
 }
 
 function revokeImagePreview(image: AttachedImage): void {
@@ -343,6 +381,8 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const [attachedImages, setAttachedImages] = useState<AttachedImage[]>(() => (
     draftKey ? draftImagesToAttachedImages(getDraft(draftKey)?.images) : []
   ));
+  const [imageUploadError, setImageUploadError] = useState<string | null>(null);
+  const [pendingImageUploadCount, setPendingImageUploadCount] = useState(0);
   const trimmedValue = value.trimStart();
   const bashMode = attachedImages.length === 0 && trimmedValue.startsWith("!");
   const bashExcluded = bashMode && trimmedValue.startsWith("!!");
@@ -455,7 +495,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       MAX_ATTACHED_IMAGES - attachedImagesRef.current.length - pendingImageCountRef.current,
     );
     const attachedBytes = attachedImagesRef.current.reduce(
-      (total, image) => total + (getBase64DecodedByteLength(image.data) ?? 0),
+      (total, image) => total + (getImageAttachmentByteLength(image) ?? 0),
       0,
     );
     const remainingBytes = Math.max(
@@ -474,31 +514,24 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     if (!imageFiles.length) return;
     pendingImageCountRef.current += imageFiles.length;
     pendingImageBytesRef.current += selectedBytes;
+    setPendingImageUploadCount((count) => count + imageFiles.length);
+    setImageUploadError(null);
     try {
-      const newImages = await Promise.all(
-        imageFiles.map(
-          (file) =>
-            new Promise<AttachedImage>((resolve, reject) => {
-              const reader = new FileReader();
-              reader.onload = () => {
-                const result = reader.result as string;
-                // result is "data:<mime>;base64,<data>"
-                const base64 = result.split(",")[1];
-                resolve({ data: base64, mimeType: file.type, previewUrl: URL.createObjectURL(file) });
-              };
-              reader.onerror = reject;
-              reader.readAsDataURL(file);
-            })
-        )
-      );
+      const results = await Promise.allSettled(imageFiles.map(uploadImageToOss));
+      const newImages = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+      const failures = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+      if (failures.length > 0) {
+        const firstError = failures[0].reason;
+        setImageUploadError(firstError instanceof Error ? firstError.message : String(firstError));
+      }
       setAttachedImages((prev) => {
         let nextBytes = prev.reduce(
-          (total, image) => total + (getBase64DecodedByteLength(image.data) ?? 0),
+          (total, image) => total + (getImageAttachmentByteLength(image) ?? 0),
           0,
         );
         const accepted: AttachedImage[] = [];
         for (const image of newImages) {
-          const bytes = getBase64DecodedByteLength(image.data) ?? 0;
+          const bytes = getImageAttachmentByteLength(image) ?? 0;
           if (prev.length + accepted.length >= MAX_ATTACHED_IMAGES || nextBytes + bytes > MAX_TOTAL_ATTACHED_IMAGE_BYTES) {
             revokeImagePreview(image);
             continue;
@@ -511,6 +544,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     } finally {
       pendingImageCountRef.current -= imageFiles.length;
       pendingImageBytesRef.current -= selectedBytes;
+      setPendingImageUploadCount((count) => Math.max(0, count - imageFiles.length));
     }
   }, [isStreaming]);
 
@@ -534,6 +568,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     setValue("");
     setAtQuery(null);
     setHistoryMenuOpen(false);
+    setImageUploadError(null);
     if (draftKey) clearDraft(draftKey);
     if (draftKeyRef.current && draftKeyRef.current !== draftKey) clearDraft(draftKeyRef.current);
     clearImages();
@@ -587,7 +622,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
 
   const handleSend = useCallback(async () => {
     const msg = value.trim();
-    if ((!msg && !attachedImages.length) || isStreaming || sendPendingRef.current) return;
+    if ((!msg && !attachedImages.length) || isStreaming || pendingImageUploadCount > 0 || sendPendingRef.current) return;
     sendPendingRef.current = true;
     onAudioUnlock?.();
     try {
@@ -608,7 +643,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     } finally {
       sendPendingRef.current = false;
     }
-  }, [value, attachedImages, isStreaming, onBuiltinCommand, onSend, clearInput, onAudioUnlock]);
+  }, [value, attachedImages, isStreaming, pendingImageUploadCount, onBuiltinCommand, onSend, clearInput, onAudioUnlock]);
 
   const slashQuery = value.startsWith("/") && !/\s/.test(value.slice(1))
     ? value.slice(1).toLowerCase()
@@ -640,6 +675,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     ? t(slashQuery ? "chat.match" : "chat.command")
     : t(slashQuery ? "chat.matches" : "chat.commands", { count: filteredSlashCommands.length });
   const hasInputText = Boolean(value.trim());
+  const canSubmit = pendingImageUploadCount === 0 && (hasInputText || attachedImages.length > 0);
   const canQueueStreamingMessage = hasInputText && attachedImages.length === 0;
 
   // ── @ file autocomplete ──────────────────────────────────────────────────
@@ -1300,6 +1336,22 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
             {compactError}
           </div>
         )}
+        {(pendingImageUploadCount > 0 || imageUploadError) && (
+          <div
+            role={imageUploadError ? "alert" : "status"}
+            style={{
+              marginBottom: 6,
+              padding: "6px 9px",
+              borderRadius: 6,
+              border: `1px solid ${imageUploadError ? "rgba(239,68,68,0.3)" : "var(--border)"}`,
+              color: imageUploadError ? "#ef4444" : "var(--text-muted)",
+              background: imageUploadError ? "rgba(239,68,68,0.07)" : "var(--bg-panel)",
+              fontSize: 12,
+            }}
+          >
+            {imageUploadError ?? t("chat.uploadingImages", { count: pendingImageUploadCount })}
+          </div>
+        )}
         {/* Image previews */}
         {attachedImages.length > 0 && (
           <div style={{ display: "flex", gap: 6, marginBottom: 6, flexWrap: "wrap" }}>
@@ -1778,21 +1830,21 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
           ) : (
             <button
               onClick={handleSend}
-              disabled={!value.trim() && !attachedImages.length}
+              disabled={!canSubmit}
               style={{
                 flexShrink: 0,
                 alignSelf: "flex-end",
                 display: "flex", alignItems: "center", gap: 6,
                 padding: "7px 14px",
-                background: (value.trim() || attachedImages.length) ? "var(--accent)" : "var(--bg-panel)",
+                background: canSubmit ? "var(--accent)" : "var(--bg-panel)",
                 border: "none",
                 borderRadius: 8,
-                color: (value.trim() || attachedImages.length) ? "#fff" : "var(--text-dim)",
-                cursor: (value.trim() || attachedImages.length) ? "pointer" : "not-allowed",
+                color: canSubmit ? "#fff" : "var(--text-dim)",
+                cursor: canSubmit ? "pointer" : "not-allowed",
                 fontSize: 13,
                 fontWeight: 600,
                 letterSpacing: "-0.01em",
-                boxShadow: (value.trim() || attachedImages.length) ? "0 1px 3px rgba(37,99,235,0.25)" : "none",
+                boxShadow: canSubmit ? "0 1px 3px rgba(37,99,235,0.25)" : "none",
                 transition: "background 0.15s, box-shadow 0.15s",
               }}
             >

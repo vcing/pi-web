@@ -32,6 +32,7 @@ export async function GET(
     const context = buildSessionContext(session.getEntries() as never, leafId, {
       deferThinking: false,
       deferToolResultImages: true,
+      deferImages: true,
     });
     const process = buildDeferredProcessPayload(context, anchorEntryId);
     if (!process) {

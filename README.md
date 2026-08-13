@@ -42,7 +42,7 @@ PI_WEB_PASSWORD='a-long-random-password' pi-web  # require Basic Auth (username:
 PI_WEB_NO_OPEN=1 pi-web         # useful when running as a background service
 ```
 
-Set `PI_WEB_PASSWORD` to protect the web interface and every API endpoint with HTTP Basic Auth. The username is always `pi`. Leaving the variable unset or empty disables authentication.
+Set `PI_WEB_PASSWORD` to protect the web interface and every API endpoint. Browsers are redirected to a password form, while API clients can continue to use HTTP Basic Auth with the fixed username `pi`. After successful browser authentication, Pi Web stores a secure, HTTP-only session cookie for 30 days so mobile browsers do not require the password again after their in-memory Basic Auth cache is cleared. Changing `PI_WEB_PASSWORD` invalidates existing session cookies. Leaving the variable unset or empty disables authentication.
 
 Pi Web can invoke a high-privilege agent. Basic Auth does not encrypt the password in transit, so do not expose plain HTTP to the internet. Use HTTPS through a trusted reverse proxy or a trusted VPN for remote access.
 API requests accept loopback names, IP literals, the selected bind hostname, and exact comma-separated names in `PI_WEB_ALLOWED_HOSTS`. Configure that variable when a trusted reverse proxy uses a different external hostname.

@@ -77,6 +77,18 @@ test("filters model options by name and id", () => {
   assert.equal(filterModelOptions(options, "  "), options);
 });
 
+test("uploads image bytes directly to OSS instead of embedding browser base64", () => {
+  const uploadSource = source.slice(
+    source.indexOf("async function uploadImageToOss"),
+    source.indexOf("function revokeImagePreview"),
+  );
+
+  assert.match(uploadSource, /\/api\/attachments\/oss\/presign/);
+  assert.match(uploadSource, /method:\s*"PUT"/);
+  assert.match(uploadSource, /body:\s*file/);
+  assert.doesNotMatch(source, /readAsDataURL|new FileReader/);
+});
+
 test("clears the editor only after the prompt has been accepted", () => {
   const sendSource = source.slice(
     source.indexOf("const handleSend = useCallback"),

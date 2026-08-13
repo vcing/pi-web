@@ -23,12 +23,20 @@ export interface TextContent {
 
 export interface ImageContent {
   type: "image";
-  source: {
+  // Pi has used both the pi-ai source shape and a flat { data, mimeType }
+  // shape in session files. Keep both forms here because historical sessions
+  // can contain either one.
+  source?: {
     type: "base64" | "url";
     media_type?: string;
     data?: string;
     url?: string;
   };
+  data?: string;
+  mimeType?: string;
+  /** Base64 payload was removed from a history response and can be fetched on demand. */
+  deferred?: boolean;
+  byteLength?: number;
 }
 
 export interface ThinkingContent {

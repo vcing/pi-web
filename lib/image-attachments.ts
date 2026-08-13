@@ -1,3 +1,5 @@
+import { parseOssImageMarker } from "./oss-image-ref.ts";
+
 export const MAX_ATTACHED_IMAGE_BYTES = 20 * 1024 * 1024;
 export const MAX_TOTAL_ATTACHED_IMAGE_BYTES = 40 * 1024 * 1024;
 export const MAX_ATTACHED_IMAGES = 10;
@@ -28,13 +30,32 @@ export function getBase64DecodedByteLength(data: string): number | null {
   return (data.length / 4) * 3 - padding;
 }
 
+export function getImageAttachmentByteLength(value: unknown): number | null {
+  if (!value || typeof value !== "object") return null;
+  const image = value as Partial<Base64ImageAttachment>;
+  if (typeof image.data !== "string" || typeof image.mimeType !== "string" || !image.mimeType.startsWith("image/")) {
+    return null;
+  }
+  const ossReference = parseOssImageMarker(image.data);
+  if (ossReference) {
+    return ossReference.mimeType === image.mimeType ? ossReference.size : null;
+  }
+  return getBase64DecodedByteLength(image.data);
+}
+
 export function isBase64ImageWithinLimits(value: unknown): value is Base64ImageAttachment {
   if (!value || typeof value !== "object") return false;
   const image = value as Partial<Base64ImageAttachment>;
   if (typeof image.data !== "string" || typeof image.mimeType !== "string" || !image.mimeType.startsWith("image/")) {
     return false;
   }
+  if (parseOssImageMarker(image.data)) return false;
   const bytes = getBase64DecodedByteLength(image.data);
+  return bytes !== null && bytes <= MAX_ATTACHED_IMAGE_BYTES;
+}
+
+export function isImageAttachmentWithinLimits(value: unknown): value is Base64ImageAttachment {
+  const bytes = getImageAttachmentByteLength(value);
   return bytes !== null && bytes <= MAX_ATTACHED_IMAGE_BYTES;
 }
 
@@ -50,10 +71,10 @@ export function validateAgentImages(value: unknown): string | null {
     if (!image || typeof image !== "object" || (image as { type?: unknown }).type !== "image") {
       return "Each attachment must be an image";
     }
-    if (!isBase64ImageWithinLimits(image)) {
-      return `Each image must be valid base64 image data of ${MAX_ATTACHED_IMAGE_BYTES / (1024 * 1024)}MB or smaller`;
+    if (!isImageAttachmentWithinLimits(image)) {
+      return `Each image must be a valid image attachment of ${MAX_ATTACHED_IMAGE_BYTES / (1024 * 1024)}MB or smaller`;
     }
-    totalBytes += getBase64DecodedByteLength((image as Base64ImageAttachment).data) ?? 0;
+    totalBytes += getImageAttachmentByteLength(image) ?? 0;
     if (totalBytes > MAX_TOTAL_ATTACHED_IMAGE_BYTES) {
       return `Images in one message must total ${MAX_TOTAL_ATTACHED_IMAGE_BYTES / (1024 * 1024)}MB or less`;
     }

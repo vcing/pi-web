@@ -6,6 +6,7 @@ import { copyText } from "@/lib/clipboard";
 import { useI18n } from "@/hooks/useI18n";
 import { parseCompactionSummary } from "@/lib/compaction-summary";
 import { getAssistantErrorMessage, isEmptyThinkingBlock } from "@/lib/message-display";
+import { getOssImagePreviewPath, isOssImageMarker } from "@/lib/oss-image-ref";
 import { parseUnifiedPatch, type SplitDiffCell } from "@/lib/patch";
 import type {
   AgentMessage,
@@ -100,7 +101,7 @@ function haveSameRelevantToolResults(
 
 export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, modelNames, cwd, onOpenFile, entryId, onFork, forking, onNavigate, prevAssistantEntryId, onEditContent, showTimestamp, prevTimestamp, sessionId }: Props) {
   if (message.role === "user") {
-    return <UserMessageView message={message as UserMessage} cwd={cwd} onOpenFile={onOpenFile} entryId={entryId} onFork={onFork} forking={forking} onNavigate={onNavigate} prevAssistantEntryId={prevAssistantEntryId} onEditContent={onEditContent} />;
+    return <UserMessageView message={message as UserMessage} cwd={cwd} onOpenFile={onOpenFile} entryId={entryId} onFork={onFork} forking={forking} onNavigate={onNavigate} prevAssistantEntryId={prevAssistantEntryId} onEditContent={onEditContent} sessionId={sessionId} />;
   }
   if (message.role === "assistant") {
     return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} />;
@@ -137,7 +138,7 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     && prev.sessionId === next.sessionId;
 });
 
-function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, onNavigate, prevAssistantEntryId, onEditContent }: {
+function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, onNavigate, prevAssistantEntryId, onEditContent, sessionId }: {
   message: UserMessage;
   cwd?: string;
   onOpenFile?: (filePath: string) => void;
@@ -147,6 +148,7 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
   onNavigate?: (entryId: string) => void;
   prevAssistantEntryId?: string;
   onEditContent?: (content: string) => void;
+  sessionId?: string;
 }) {
   const { t } = useI18n();
   const [hovered, setHovered] = useState(false);
@@ -160,10 +162,12 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
           .map((b) => b.text)
           .join("\n");
 
-  const imageBlocks: ImageContent[] =
+  const imageBlocks: Array<{ image: ImageContent; blockIndex: number }> =
     typeof message.content === "string"
       ? []
-      : message.content.filter((b): b is ImageContent => b.type === "image");
+      : message.content.flatMap((block, blockIndex) => (
+          block.type === "image" ? [{ image: block as ImageContent, blockIndex }] : []
+        ));
 
   const time = formatTime(message.timestamp);
   const canFork = !!entryId && !!onFork;
@@ -199,25 +203,19 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
         >
           {imageBlocks.length > 0 && (
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: content ? 8 : 0 }}>
-              {imageBlocks.map((img, i) => {
-                // lib/types.ts ImageContent uses {source:{type,data,media_type,url}}
-                // pi-ai on-disk format uses flat {data, mimeType} — handle both
-                const flat = img as unknown as { data?: string; mimeType?: string };
-                const src = img.source
-                  ? img.source.type === "base64"
-                    ? `data:${img.source.media_type};base64,${img.source.data}`
-                    : img.source.url ?? ""
-                  : flat.data
-                    ? `data:${flat.mimeType};base64,${flat.data}`
-                    : "";
-                return (
+              {imageBlocks.map(({ image, blockIndex }, i) => {
+                const src = imageSource(image, sessionId, entryId, blockIndex);
+                return src ? (
                   // eslint-disable-next-line @next/next/no-img-element
                   <img
                     key={i}
                     src={src}
                     alt=""
+                    loading="lazy"
                     style={{ maxWidth: 240, maxHeight: 240, borderRadius: 6, objectFit: "contain", display: "block", border: "1px solid rgba(59,130,246,0.15)" }}
                   />
+                ) : (
+                  <span key={i} style={{ color: "var(--text-dim)", fontSize: 12 }}>image unavailable</span>
                 );
               })}
             </div>
@@ -1339,14 +1337,23 @@ function getMessageImages(content: CustomMessage["content"] | UserMessage["conte
   return content.filter((b): b is ImageContent => b.type === "image");
 }
 
-function imageSource(img: ImageContent): string {
-  const flat = img as unknown as { data?: string; mimeType?: string };
-  if (img.source) {
-    return img.source.type === "base64"
-      ? `data:${img.source.media_type};base64,${img.source.data}`
-      : img.source.url ?? "";
+function imageSource(img: ImageContent, sessionId?: string, entryId?: string, blockIndex?: number): string {
+  if (img.deferred && sessionId && entryId !== undefined && blockIndex !== undefined) {
+    return `/api/sessions/${encodeURIComponent(sessionId)}/entries/${encodeURIComponent(entryId)}/image?blockIndex=${blockIndex}`;
   }
-  return flat.data ? `data:${flat.mimeType};base64,${flat.data}` : "";
+
+  const flat = img as ImageContent & { data?: string; mimeType?: string };
+  if (img.source) {
+    if (img.source.type === "url") return img.source.url ?? "";
+    if (!img.source.data) return "";
+    return isOssImageMarker(img.source.data)
+      ? getOssImagePreviewPath(img.source.data)
+      : `data:${img.source.media_type ?? img.mimeType ?? "application/octet-stream"};base64,${img.source.data}`;
+  }
+  if (!flat.data) return "";
+  return isOssImageMarker(flat.data)
+    ? getOssImagePreviewPath(flat.data)
+    : `data:${flat.mimeType ?? "application/octet-stream"};base64,${flat.data}`;
 }
 
 function safeJson(value: unknown): string {

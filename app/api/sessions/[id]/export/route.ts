@@ -7,6 +7,8 @@ import { promisify } from "util";
 import { fileURLToPath, pathToFileURL } from "url";
 import { NextResponse } from "next/server";
 import { resolveSessionPath } from "@/lib/session-reader";
+import { OSS_IMAGE_MARKER_PREFIX, parseOssImageMarker } from "@/lib/oss-image-ref";
+import { createOssDownloadUrl } from "@/lib/oss-storage";
 
 const execFileAsync = promisify(execFile);
 
@@ -121,6 +123,34 @@ async function getPiCliPath(): Promise<string | null> {
  * The helper `n(s)` strips \r\n → \n on both the HTML and the
  * replacement strings, ensuring cross-platform matching.
  */
+async function inlineOssImagesForExport(html: string): Promise<string> {
+  const pattern = new RegExp(
+    `data:(image\\/[a-zA-Z0-9.+-]+);base64,(${OSS_IMAGE_MARKER_PREFIX}[^\"'<>\\s]+)`,
+    "g",
+  );
+  const matches = [...html.matchAll(pattern)];
+  const replacements = new Map<string, Promise<string>>();
+
+  for (const match of matches) {
+    const fullValue = match[0];
+    const marker = match[2];
+    if (replacements.has(fullValue)) continue;
+    const reference = parseOssImageMarker(marker);
+    if (!reference) continue;
+    replacements.set(fullValue, (async () => {
+      const response = await fetch(await createOssDownloadUrl(reference));
+      if (!response.ok) throw new Error(`Could not load OSS image for export (HTTP ${response.status})`);
+      const data = Buffer.from(await response.arrayBuffer()).toString("base64");
+      return `data:${reference.mimeType};base64,${data}`;
+    })());
+  }
+
+  for (const [source, replacement] of replacements) {
+    html = html.replaceAll(source, await replacement);
+  }
+  return html;
+}
+
 function patchExportHtml(html: string): string {
   // Normalize line endings: route.ts is CRLF, template.js is LF.
   // Without this, the replace() below would fail on Windows.
@@ -261,7 +291,7 @@ export async function GET(
     try {
       await exportSession(filePath, outputPath);
 
-      const html = readFileSync(outputPath, "utf8");
+      const html = await inlineOssImagesForExport(readFileSync(outputPath, "utf8"));
       const patchedHtml = patchExportHtml(html);
       return new Response(patchedHtml, {
         headers: {

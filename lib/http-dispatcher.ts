@@ -11,6 +11,14 @@ const dispatcherGlobal = globalThis as DispatcherGlobal;
 const originalGlobalFetch = globalThis.fetch;
 const ignoreUndiciDispatcherError = (): void => {};
 
+export function applyHttpProxySettings(httpProxy: string | undefined): void {
+  const proxy = httpProxy?.trim();
+  if (!proxy) return;
+
+  process.env.HTTP_PROXY ??= proxy;
+  process.env.HTTPS_PROXY ??= proxy;
+}
+
 function parseHttpIdleTimeoutMs(value: unknown): number | undefined {
   if (typeof value === "string") {
     const trimmed = value.trim();
