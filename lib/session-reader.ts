@@ -11,6 +11,7 @@ import type { SessionEntry as PiSessionEntry } from "@earendil-works/pi-coding-a
 import { normalizeToolCalls } from "./normalize";
 import { IncrementalSessionIndex } from "./session-index";
 import { isOssImageMarker } from "./oss-image-ref.ts";
+import { projectIdentityKey } from "./project-identity";
 import { deferBase64ImagesInMessage } from "./session-media";
 import { sessionPathKey } from "./session-path";
 import { resolveProject, type ProjectInfo } from "./worktree";
@@ -26,9 +27,11 @@ export async function attachSessionProjectInfo(sessions: SessionInfo[]): Promise
 
   return sessions.map((session) => {
     const project = session.cwd ? projectByCwd.get(session.cwd) : undefined;
+    const projectRoot = project?.projectRoot ?? session.cwd;
     return {
       ...session,
-      projectRoot: project?.projectRoot ?? session.cwd,
+      projectRoot,
+      projectKey: projectIdentityKey(projectRoot),
       ...(project?.isWorktree && project.branch ? { worktreeBranch: project.branch } : {}),
     };
   });
