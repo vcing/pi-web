@@ -538,11 +538,11 @@ export class AgentSessionWrapper {
 
       case "set_model": {
         const { provider, modelId } = command as { provider: string; modelId: string };
-        let model = this.inner.modelRuntime.getModel(provider, modelId);
-        if (!model) {
-          await this.inner.modelRuntime.refresh({ allowNetwork: false });
-          model = this.inner.modelRuntime.getModel(provider, modelId);
-        }
+        // models.json can change while a long-lived web session is open. Refresh
+        // the model runtime before resolving the selection so endpoint/auth
+        // overrides are not read from a stale snapshot.
+        await this.inner.modelRuntime.refresh({ allowNetwork: false });
+        const model = this.inner.modelRuntime.getModel(provider, modelId);
         if (!model) throw new Error(`Model not found: ${provider}/${modelId}`);
         await this.inner.setModel(model);
         invalidateModelsCache();
@@ -713,6 +713,10 @@ export class AgentSessionWrapper {
         this.resetExtensionWidgetsForReload();
         this.syncProjectTrust();
         await this.inner.reload();
+        // AgentSession.reload() reloads resources and settings, but not models.json.
+        // Keep the slash command's observable "reload session resources" contract
+        // by explicitly refreshing the model runtime as well.
+        await this.inner.modelRuntime.refresh({ allowNetwork: false });
         if (typeof this.inner.bindExtensions !== "function") {
           this.inner.extensionRunner.setUIContext?.(this.createExtensionUiContext(), "rpc");
         }
